@@ -412,7 +412,9 @@ tbody tr.clickable{cursor:pointer}
         <div style="font-size:26px;margin-bottom:6px">📄</div>
         <div><b>Arrastra aquí</b> los archivos .xlsx / .xlsm / .xlsb — o haz clic para elegirlos</div>
         <div class="note" style="margin-top:8px">TGO MIC · Pase 6 a 7 · Disciplina Operativa · Rank · Plan de Cobranza · Indicadores CH</div>
-        <input type="file" id="fileInput" multiple accept=".xlsx,.xlsm,.xls,.xlsb,.neza,.enc" style="display:none">
+        <!-- sin "accept": en iPhone y iPad el selector pinta en gris los .xlsb y no deja
+             elegirlos. El tipo de archivo se valida en el código al cargarlo. -->
+        <input type="file" id="fileInput" multiple style="display:none">
       </div>
       <div class="bar" id="upBar" style="display:none"><i></i></div>
       <div class="filelist" id="fileList"></div>
@@ -3795,6 +3797,14 @@ async function idbGet(key) {
     rq.onsuccess = () => res(rq.result); rq.onerror = () => rej(rq.error);
   });
 }
+async function idbDel(key) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction(IDB_STORE, "readwrite");
+    tx.objectStore(IDB_STORE).delete(key);
+    tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error);
+  });
+}
 async function idbClear() {
   const db = await idb();
   return new Promise((res, rej) => {
@@ -3827,16 +3837,58 @@ function remapChunks(chunks, savedGeo, savedDates) {
   return chunks;
 }
 
+/* Guardar los bloques tal cual ocupaba cientos de megas —cada semana trae el detalle
+   por gestor— y el navegador acababa rechazando el guardado en silencio. Ahora se
+   guarda un solo paquete comprimido, que ocupa unas cincuenta veces menos. */
+/* El detalle por gestor —unos 75,000 renglones por semana entre TGO, disciplina,
+   plan y el detalle diario— sólo se conserva de las últimas GES_WIN semanas, igual
+   que en el histórico publicado. Los totales por gerencia, región, cuartel y
+   división se guardan siempre, de todas las semanas. */
+const GES_WIN = 13;
+const esDetalleGestor = ds => /_g$/.test(ds);
+
+function podarDetalleGestor() {
+  const sems = STORED.map(c => c.week).concat(typeof ALLWEEKS !== "undefined" ? ALLWEEKS : []);
+  if (!sems.length) return 0;
+  const piso = Math.max.apply(null, sems) - GES_WIN + 1;
+  const antes = STORED.length;
+  STORED = STORED.filter(c => !esDetalleGestor(c.ds) || c.week >= piso);
+  return antes - STORED.length;
+}
+
+async function paqueteGz() {
+  const payload = JSON.stringify({ v: 1, geo: GEO, dates: DB.dates || [], chunks: STORED });
+  const bytes = new TextEncoder().encode(payload);
+  if (typeof CompressionStream !== "function") return null;
+  const cs = new CompressionStream("gzip");
+  const buf = await new Response(new Blob([bytes]).stream().pipeThrough(cs)).arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+async function dePaqueteGz(u8) {
+  const ds = new DecompressionStream("gzip");
+  const txt = await new Response(new Blob([u8]).stream().pipeThrough(ds)).text();
+  return JSON.parse(txt);
+}
+
 async function persist(chunks) {
   chunks.forEach(c => {
     c.v = verMin(c.ds);
     STORED = STORED.filter(s => !(s.ds === c.ds && s.week === c.week));
     STORED.push(c);
   });
+  podarDetalleGestor();
   try {
-    await idbPut("chunks", STORED);
-    await idbPut("geo", GEO);
-    await idbPut("dates", DB.dates || []);
+    const gz = await paqueteGz();
+    if (gz) {
+      await idbPut("paquete", gz);
+      await idbDel("chunks");           /* el formato viejo, sin comprimir */
+      await idbDel("geo"); await idbDel("dates");
+    } else {
+      await idbPut("chunks", STORED);
+      await idbPut("geo", GEO);
+      await idbPut("dates", DB.dates || []);
+    }
     IDB_OK = true;
     return;
   } catch (e) {
@@ -3851,12 +3903,30 @@ async function persist(chunks) {
   } catch (e) {
     IDB_OK = false;
     console.warn("No se pudo guardar automáticamente", e);
+    /* antes esto fallaba en silencio y el usuario creía que sí se había guardado */
+    toast("No se pudo guardar en este equipo: el navegador no tiene espacio. " +
+          "Los datos se ven ahora, pero se pierden al cerrar. Usa 💾 Guardar avances.", 9000);
   }
 }
 
 const LS_KEY = "neza_chunks_v1";
 
 async function loadStored() {
+  try {
+    const paq = await idbGet("paquete");
+    if (paq) {
+      const p = await dePaqueteGz(paq);
+      if (p.chunks && p.chunks.length) {
+        STORED = remapChunks(p.chunks, p.geo, p.dates);
+        mergeChunks(filtrarIncompatibles(STORED));
+        revisarVersion();
+        IDB_OK = true;
+        return STORED.length;
+      }
+    }
+  } catch (e) {
+    console.warn("No se pudo leer el paquete guardado", e);
+  }
   try {
     const geo = await idbGet("geo");
     const dts = await idbGet("dates");
@@ -3978,7 +4048,12 @@ async function saveProgress() {
     ? "avances.enc"      /* nombre fijo: es el que la app busca en el sitio */
     : `Avances Torre de Control S${weeks[0]}-S${weeks[weeks.length - 1]} ${stamp}.neza`;
   downloadBlob(body, nombre, ext === "avances" ? "application/octet-stream" : "text/plain");
-  try { await idbPut("chunks", STORED); await idbPut("geo", GEO); IDB_OK = true; } catch (e) { IDB_OK = false; }
+  try {
+    const gz = await paqueteGz();
+    if (gz) await idbPut("paquete", gz);
+    else { await idbPut("chunks", STORED); await idbPut("geo", GEO); }
+    IDB_OK = true;
+  } catch (e) { IDB_OK = false; }
   if (ext === "avances") {
     /* el navegador le añade -1, -2… si ya existe uno igual, y entonces el sitio no
        lo encuentra: por eso se insiste en el nombre exacto */
@@ -4317,7 +4392,7 @@ function updateDataChip() {
 /* El histórico va en dos archivos para que ninguno rebase el límite de 25 MiB de
    GitHub: el general y el detalle por gestor. Cada uno se acepta dentro de data/
    o suelto en la raíz, porque al subirlos a mano es fácil que queden en cualquiera. */
-const APP_VER = "26.11.09-1647";   // lo sustituye build.py en cada compilación
+const APP_VER = "26.12.11-1725";   // lo sustituye build.py en cada compilación
 let AV_INFO = null;      // avances compartidos que se aplicaron al abrir
 let LLAVE_ACT = null;    // llave con la que se abrió el histórico
 const DATA_BASE = ["data/dataset.json.gz", "dataset.json.gz"];
